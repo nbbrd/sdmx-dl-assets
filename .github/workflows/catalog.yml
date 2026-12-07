@@ -1,0 +1,117 @@
+name: 📚 Daily catalog
+
+# Publishes the flows of the public sources bundled in sdmx-dl as assets of the rolling "catalog" release,
+# using the sdmx-dl API of the latest snapshot deployed by nbbrd/sdmx-dl (sdmx-dl-standalone) through JBang.
+# The daily statistics are committed to history/, which also keeps the schedule alive
+# (GitHub disables scheduled workflows after 60 days without commits).
+
+on:
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Publish even if the catalog lost more than half of its flows'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '47 5 * * *'
+      timezone: 'Europe/Brussels'
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  JAVA_VERSION: 21
+  CATALOG_TAG: catalog
+  CATALOG_SCRIPT: .github/scripts/catalog/Catalog.java
+  SDMXDL_REPO: https://central.sonatype.com/repository/maven-snapshots/com/github/nbbrd/sdmx-dl/sdmx-dl-standalone
+
+jobs:
+  catalog-job:
+    if: github.event.repository.fork == false
+    permissions:
+      contents: write
+
+    name: 📚 Catalog
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: ⚙️ Checkout
+        uses: actions/checkout@v7
+
+      - name: ☕ Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: ☕ Setup JBang
+        uses: jbangdev/setup-jbang@v0.1.1
+
+      - name: 🔖 Find latest sdmx-dl snapshot
+        run: |
+          VERSION=$(curl -fsSL "$SDMXDL_REPO/maven-metadata.xml" | sed -n 's:.*<latest>\(.*\)</latest>.*:\1:p')
+          VALUE=$(curl -fsSL "$SDMXDL_REPO/$VERSION/maven-metadata.xml" | tr -d ' \r\n' | grep -o '<snapshotVersion><extension>jar</extension><value>[^<]*' | sed 's:.*<value>::')
+          test -n "$VALUE"
+          echo "SDMXDL_VERSION=$VALUE" >> "$GITHUB_ENV"
+
+      - name: 📥 Download previous catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! OUTPUT=$(gh release view "$CATALOG_TAG" --json tagName 2>&1); then
+            if [[ "$OUTPUT" == *"release not found"* ]]; then
+              echo "::notice title=No previous catalog::First run"
+              exit 0
+            fi
+            echo "$OUTPUT"
+            exit 1
+          fi
+          gh release download "$CATALOG_TAG" -p flows.csv.gz -D out/previous
+
+      - name: 🔎 Dump sources and flows
+        run: jbang "-Dsdmxdl.version=$SDMXDL_VERSION" "$CATALOG_SCRIPT" dump --out out/dump
+
+      - name: 📝 Merge with previous catalog and write report
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          ARGS=(--dump out/dump --out out/catalog --history history --sdmxdl-version "sdmx-dl $SDMXDL_VERSION")
+          if [ -f out/previous/flows.csv.gz ]; then ARGS+=(--previous out/previous/flows.csv.gz); fi
+          if [ "$FORCE" = "true" ]; then ARGS+=(--force); fi
+          jbang "-Dsdmxdl.version=$SDMXDL_VERSION" "$CATALOG_SCRIPT" report "${ARGS[@]}"
+          cat out/catalog/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 🚀 Publish catalog
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$CATALOG_TAG" > /dev/null 2>&1; then
+            gh release create "$CATALOG_TAG" --latest --title "Flow catalog" --notes-file out/catalog/report.md
+          fi
+          gh release upload "$CATALOG_TAG" out/catalog/flows.csv.gz out/catalog/sources.csv out/catalog/report.md out/catalog/manifest.json --clobber
+          gh release edit "$CATALOG_TAG" --notes-file out/catalog/report.md
+
+      - name: 📦 Keep raw dump
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: dump
+          path: out/dump
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: 📈 Commit history
+        if: ${{ !cancelled() }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add history
+          if git diff --cached --quiet; then
+            echo "::notice title=History unchanged::Nothing to commit"
+          else
+            git commit -m "Update catalog history $(date -u +%F)"
+            git pull --rebase
+            git push
+          fi
